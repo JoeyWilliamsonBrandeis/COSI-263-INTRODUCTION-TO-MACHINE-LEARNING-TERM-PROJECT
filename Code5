@@ -1,0 +1,89 @@
+import numpy as np
+import pandas as pd
+import sys
+import lightgbm as lgb
+from sklearn.metrics import roc_auc_score
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+data = pd.read_csv("train_split.csv", index_col=0)
+test = pd.read_csv("test_split.csv") 
+
+weeks = np.sort(data["f_2"].unique())
+cutoff = weeks[int(len(weeks) * 0.8)]
+train = data[data["f_2"] < cutoff].copy()
+val = data[data["f_2"] >= cutoff].copy()
+
+drop_cols = ["case_id", "f_1", "f_2", "target"]
+feature_cols = [c for c in data.columns if c not in drop_cols]
+
+string_cols = [c for c in feature_cols
+               if not pd.api.types.is_numeric_dtype(data[c])]
+num_cols = [c for c in feature_cols if c not in string_cols]
+
+cat_cols = []
+cat_types = {}
+
+for column in string_cols:
+    cats = train[column].dropna().unique()
+    cat_types[column] = pd.CategoricalDtype(categories=cats)
+    cat_cols.append(column)
+
+def encode(df):
+    for column in string_cols:
+        s = df[column].astype(object)
+        s = s.where(s.isin(cat_types[column].categories), np.nan)  # unseen -> NaN
+        df[column] = s.astype(cat_types[column])
+
+for df in (train, val, test):
+    encode(df)
+
+x_train, y_train = train[feature_cols], train["target"]
+x_val, y_val = val[feature_cols], val["target"]
+
+x_test = test[feature_cols]
+
+model = lgb.LGBMClassifier(
+    n_estimators=5000,
+    learning_rate=0.02,
+    num_leaves=50,
+    max_depth=-10,
+    min_child_samples=200,
+    subsample=0.8, subsample_freq=1,
+    colsample_bytree=0.5,
+    reg_alpha=1.0,
+    reg_lambda=5.0,
+    random_state=42,
+)
+
+model.fit(
+    x_train, y_train,
+    eval_set=[(x_val, y_val)],
+    eval_metric="auc",
+    callbacks=[lgb.early_stopping(100), lgb.log_evaluation(100)],
+)
+
+train_auc = roc_auc_score(y_train, model.predict_proba(x_train)[:, 1])
+val_auc = roc_auc_score(y_val, model.predict_proba(x_val)[:, 1])
+print(f"LGBM train AUC: {train_auc:.4f}")
+print(f"LGBM val AUC:   {val_auc:.4f}")
+
+sys.exit()
+
+imp_df = pd.DataFrame(
+    {"feature": x_train.columns, "importance": model.feature_importances_}
+).sort_values("importance", ascending=False)
+
+print(imp_df)
+
+probs = model.predict_proba(x_test)[:, 1]
+
+# Submission file: one probability per line, no header, same order as test file
+np.savetxt("predictions.txt", probs, fmt="%.6f")
+
+# Optional: a copy with case_id for your own checking and the explanation file
+pd.DataFrame({"case_id": test["case_id"], "prediction": probs}) \
+  .to_csv("predictions_with_id.csv", index=False)
+
+print(len(test), len(probs))                     # these must match
+print(pd.Series(probs).describe())               # mean should be near 0.03
